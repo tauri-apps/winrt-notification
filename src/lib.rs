@@ -80,6 +80,7 @@ pub struct Toast {
     app_id: String,
     progress: Option<Progress>,
     scenario: Option<Scenario>,
+    launch: Option<String>,
     on_activated: Option<TypedEventHandler<ToastNotification, IInspectable>>,
     on_dismissed: Option<TypedEventHandler<ToastNotification, ToastDismissedEventArgs>>,
     buttons: Vec<Button>,
@@ -346,6 +347,7 @@ impl Toast {
             app_id: app_id.to_string(),
             progress: None,
             scenario: None,
+            launch: None,
             on_activated: None,
             on_dismissed: None,
             buttons: Vec::new(),
@@ -391,6 +393,15 @@ impl Toast {
     /// The system also plays the suitable notification sound as well.
     pub fn scenario(mut self, scenario: Scenario) -> Toast {
         self.scenario = Some(scenario);
+        self
+    }
+
+    /// Set the launch arguments for the toast.
+    ///
+    /// This string is passed to [`on_activated`](Self::on_activated) when the user clicks the toast body.
+    /// If not set or empty, [`on_activated`](Self::on_activated) receives `None`.
+    pub fn launch(mut self, arguments: &str) -> Toast {
+        self.launch = Some(arguments.to_string());
         self
     }
 
@@ -480,6 +491,11 @@ impl Toast {
         self
     }
 
+    /// Set the function to be called when the toast is activated.
+    ///
+    /// When a button added via [`add_button`](Self::add_button) is clicked, `f` receives its `action`.
+    /// When the toast body is clicked, `f` receives the value set via [`launch`](Self::launch),
+    /// or `None` if no launch arguments were set (or if empty).
     // HACK: f is static so that we know the function is valid to call.
     //       this would be nice to remove at some point
     pub fn on_activated<F>(mut self, f: F) -> Self
@@ -584,6 +600,10 @@ impl Toast {
                 Scenario::IncomingCall => h!("incomingCall"),
             };
             xml_el_toast.SetAttribute(h!("scenario"), scenario)?;
+        }
+
+        if let Some(launch) = &self.launch {
+            xml_el_toast.SetAttribute(h!("launch"), &HSTRING::from(launch))?;
         }
 
         xml_el_binding.SetAttribute(h!("template"), template_binding)?;
@@ -867,6 +887,45 @@ mod tests {
             .text2("line2")
             .duration(Duration::Short)
             .sound(None);
+
+        let template = toast.create_template().unwrap();
+        assert_eq!(
+            template
+                .Content()
+                .unwrap()
+                .GetXml()
+                .unwrap()
+                .to_string_lossy(),
+            expected
+        );
+    }
+
+    #[test]
+    fn create_template_xml_launch() {
+        let expected = r#"<toast launch="action=open&amp;id=&quot;42&quot;"><visual><binding template="ToastGeneric"/></visual><actions><action content="Open" arguments="open:42"/></actions></toast>"#;
+        let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+            .launch(r#"action=open&id="42""#)
+            .add_button("Open", "open:42");
+
+        let template = toast.create_template().unwrap();
+        assert_eq!(
+            template
+                .Content()
+                .unwrap()
+                .GetXml()
+                .unwrap()
+                .to_string_lossy(),
+            expected
+        );
+    }
+
+    #[test]
+    fn create_template_xml_launch_with_toast_attributes() {
+        let expected = r#"<toast duration="short" scenario="reminder" launch="open:123"><visual><binding template="ToastGeneric"/></visual></toast>"#;
+        let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+            .duration(Duration::Short)
+            .scenario(Scenario::Reminder)
+            .launch("open:123");
 
         let template = toast.create_template().unwrap();
         assert_eq!(
