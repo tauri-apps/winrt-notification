@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.9.0]
+
+- [`2641d97`](https://github.com/tauri-apps/winrt-notification/commit/2641d977ae351d6e379627d07a5f622a01744ca3) ([#63](https://github.com/tauri-apps/winrt-notification/pull/63) by [@hhelibeb](https://github.com/tauri-apps/winrt-notification/../../hhelibeb)) Added `Toast::launch` to set the `<toast launch="...">` attribute passed to `Toast::on_activated` when clicking the toast body.
+
 ## \[0.8.1]
 
 - [`31e18ea`](https://github.com/tauri-apps/winrt-notification/commit/31e18ea433a5c26f882335fb9556b82c726fa000) ([#60](https://github.com/tauri-apps/winrt-notification/pull/60) by [@FabianLars](https://github.com/tauri-apps/winrt-notification/../../FabianLars)) Fixed an issue that caused audio and buttons to be missing since `0.8.0`.
