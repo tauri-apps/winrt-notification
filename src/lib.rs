@@ -37,7 +37,7 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::{Collections::StringMap, TypedEventHandler},
     UI::Notifications::{
-        NotificationData, ToastActivatedEventArgs, ToastDismissedEventArgs,
+        NotificationData, ToastActivatedEventArgs, ToastDismissedEventArgs, ToastFailedEventArgs,
         ToastNotificationManager,
     },
 };
@@ -45,6 +45,7 @@ use windows::{
 use std::fmt::Display;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 pub use windows::core::HSTRING;
 pub use windows::UI::Notifications::NotificationUpdateResult;
@@ -70,6 +71,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// - `TimedOut`: The toast notification was dismissed because it timed out.
 pub use windows::UI::Notifications::ToastDismissalReason;
 
+type ActivatedCallback = Arc<Mutex<dyn Fn(Option<String>) -> Result<()> + Send + 'static>>;
+type DismissedCallback =
+    Arc<Mutex<dyn Fn(Option<ToastDismissalReason>) -> Result<()> + Send + 'static>>;
+
 pub struct Toast {
     duration: Option<Duration>,
     title: Option<String>,
@@ -81,8 +86,8 @@ pub struct Toast {
     progress: Option<Progress>,
     scenario: Option<Scenario>,
     launch: Option<String>,
-    on_activated: Option<TypedEventHandler<ToastNotification, IInspectable>>,
-    on_dismissed: Option<TypedEventHandler<ToastNotification, ToastDismissedEventArgs>>,
+    on_activated: Option<ActivatedCallback>,
+    on_dismissed: Option<DismissedCallback>,
     buttons: Vec<Button>,
 }
 
@@ -502,10 +507,7 @@ impl Toast {
     where
         F: Fn(Option<String>) -> Result<()> + Send + 'static,
     {
-        self.on_activated = Some(TypedEventHandler::new(move |_, insp| {
-            let _ = f(Self::get_activated_action(&insp));
-            Ok(())
-        }));
+        self.on_activated = Some(Arc::new(Mutex::new(f)));
         self
     }
 
@@ -548,10 +550,7 @@ impl Toast {
     where
         F: Fn(Option<ToastDismissalReason>) -> Result<()> + Send + 'static,
     {
-        self.on_dismissed = Some(TypedEventHandler::new(move |_, args| {
-            let _ = f(Self::get_dismissed_reason(&args));
-            Ok(())
-        }));
+        self.on_dismissed = Some(Arc::new(Mutex::new(f)));
         self
     }
 
@@ -770,36 +769,188 @@ impl Toast {
     /// Display the toast on the screen
     pub fn show(&self) -> Result<()> {
         let toast_template = self.create_template()?;
-        if let Some(handler) = &self.on_activated {
-            toast_template.Activated(handler)?;
-        }
-
-        if let Some(handler) = &self.on_dismissed {
-            toast_template.Dismissed(handler)?;
-        }
+        let registered = if self.on_activated.is_some() || self.on_dismissed.is_some() {
+            Some(attach_event_handlers(
+                &toast_template,
+                self.on_activated.as_ref(),
+                self.on_dismissed.as_ref(),
+            )?)
+        } else {
+            None
+        };
 
         let toast_notifier =
-            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&self.app_id))?;
+            match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(&self.app_id))
+            {
+                Ok(notifier) => notifier,
+                Err(err) => {
+                    if let Some(handlers) = &registered {
+                        EventTokens::cleanup(&handlers.tokens, &toast_template);
+                    }
+                    return Err(err.into());
+                }
+            };
 
         if let Some(progress) = &self.progress {
-            toast_template.SetTag(&progress.tag())?;
+            let setup_res: Result<()> = (|| {
+                toast_template.SetTag(&progress.tag())?;
 
-            let map = StringMap::new()?;
-            map.Insert(h!("progressTitle"), &progress.title())?;
-            map.Insert(h!("progressStatus"), &progress.status())?;
-            map.Insert(h!("progressValue"), &progress.value())?;
-            map.Insert(h!("progressValueString"), &progress.value_string())?;
+                let map = StringMap::new()?;
+                map.Insert(h!("progressTitle"), &progress.title())?;
+                map.Insert(h!("progressStatus"), &progress.status())?;
+                map.Insert(h!("progressValue"), &progress.value())?;
+                map.Insert(h!("progressValueString"), &progress.value_string())?;
 
-            let data =
-                NotificationData::CreateNotificationDataWithValuesAndSequenceNumber(&map, 1)?;
-            toast_template.SetData(&data)?;
+                let data =
+                    NotificationData::CreateNotificationDataWithValuesAndSequenceNumber(&map, 1)?;
+                toast_template.SetData(&data)?;
+                Ok(())
+            })();
+            if let Err(err) = setup_res {
+                if let Some(handlers) = &registered {
+                    EventTokens::cleanup(&handlers.tokens, &toast_template);
+                }
+                return Err(err);
+            }
         }
 
         // Show the toast.
         let result = toast_notifier.Show(&toast_template).map_err(Into::into);
+        if result.is_err() {
+            if let Some(handlers) = &registered {
+                EventTokens::cleanup(&handlers.tokens, &toast_template);
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(10));
         result
     }
+}
+
+#[derive(Default)]
+struct EventTokens {
+    activated: Option<i64>,
+    dismissed: Option<i64>,
+    failed: Option<i64>,
+}
+
+impl EventTokens {
+    fn cleanup(shared: &Mutex<Self>, toast: &ToastNotification) {
+        let tokens = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if let Some(token) = tokens.activated {
+            let _ = toast.RemoveActivated(token);
+        }
+        if let Some(token) = tokens.dismissed {
+            let _ = toast.RemoveDismissed(token);
+        }
+        if let Some(token) = tokens.failed {
+            let _ = toast.RemoveFailed(token);
+        }
+    }
+}
+
+struct CleanupGuard<'a> {
+    tokens: &'a Mutex<EventTokens>,
+    toast: Option<&'a ToastNotification>,
+}
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(toast) = self.toast {
+            EventTokens::cleanup(self.tokens, toast);
+        }
+    }
+}
+
+struct RegisteredHandlers {
+    tokens: Arc<Mutex<EventTokens>>,
+    #[cfg(test)]
+    activated: Option<TypedEventHandler<ToastNotification, IInspectable>>,
+    #[cfg(test)]
+    dismissed: TypedEventHandler<ToastNotification, ToastDismissedEventArgs>,
+    #[cfg(test)]
+    failed: TypedEventHandler<ToastNotification, ToastFailedEventArgs>,
+}
+
+fn attach_event_handlers(
+    toast: &ToastNotification,
+    on_activated: Option<&ActivatedCallback>,
+    on_dismissed: Option<&DismissedCallback>,
+) -> Result<RegisteredHandlers> {
+    let tokens = Arc::new(Mutex::new(EventTokens::default()));
+
+    let activated = on_activated.map(|user_handler| {
+        let user_handler = Arc::clone(user_handler);
+        let tokens_ref = Arc::clone(&tokens);
+        TypedEventHandler::<ToastNotification, IInspectable>::new(move |sender, insp| {
+            let _guard = CleanupGuard {
+                tokens: &tokens_ref,
+                toast: sender.as_ref(),
+            };
+            let action = Toast::get_activated_action(&insp.as_ref().cloned());
+            let _ = user_handler.lock().unwrap_or_else(|e| e.into_inner())(action);
+            Ok(())
+        })
+    });
+
+    let dismissed = {
+        let user_handler = on_dismissed.cloned();
+        let tokens_ref = Arc::clone(&tokens);
+        TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |sender, args| {
+            let _guard = CleanupGuard {
+                tokens: &tokens_ref,
+                toast: sender.as_ref(),
+            };
+            if let Some(handler) = &user_handler {
+                let reason = Toast::get_dismissed_reason(&args.as_ref().cloned());
+                let _ = handler.lock().unwrap_or_else(|e| e.into_inner())(reason);
+            }
+            Ok(())
+        })
+    };
+
+    let failed = {
+        let tokens_ref = Arc::clone(&tokens);
+        TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |sender, _| {
+            if let Some(toast) = sender.as_ref() {
+                EventTokens::cleanup(&tokens_ref, toast);
+            }
+            Ok(())
+        })
+    };
+
+    if let Some(handler) = &activated {
+        let token = toast.Activated(handler)?;
+        tokens.lock().unwrap_or_else(|e| e.into_inner()).activated = Some(token);
+    }
+
+    match toast.Dismissed(&dismissed) {
+        Ok(token) => tokens.lock().unwrap_or_else(|e| e.into_inner()).dismissed = Some(token),
+        Err(err) => {
+            EventTokens::cleanup(&tokens, toast);
+            return Err(err.into());
+        }
+    }
+
+    match toast.Failed(&failed) {
+        Ok(token) => tokens.lock().unwrap_or_else(|e| e.into_inner()).failed = Some(token),
+        Err(err) => {
+            EventTokens::cleanup(&tokens, toast);
+            return Err(err.into());
+        }
+    }
+
+    Ok(RegisteredHandlers {
+        tokens,
+        #[cfg(test)]
+        activated,
+        #[cfg(test)]
+        dismissed,
+        #[cfg(test)]
+        failed,
+    })
 }
 
 fn is_newer_than_windows81() -> bool {
@@ -937,5 +1088,92 @@ mod tests {
                 .to_string_lossy(),
             expected
         );
+    }
+
+    #[cfg(windows)]
+    fn process_handle_count() -> u32 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessHandleCount(
+                h_process: *mut std::ffi::c_void,
+                pdw_handle_count: *mut u32,
+            ) -> i32;
+        }
+        let mut count = 0u32;
+        let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+        assert_ne!(ok, 0, "GetProcessHandleCount failed");
+        count
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn event_handlers_remove_tokens_and_release_handles_on_terminal_events() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Warm up WinRT once so one-time runtime handles are excluded from the delta.
+        {
+            let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+                .on_activated(|_| Ok(()))
+                .on_dismissed(|_| Ok(()));
+            let template = toast.create_template().unwrap();
+            let handlers = attach_event_handlers(
+                &template,
+                toast.on_activated.as_ref(),
+                toast.on_dismissed.as_ref(),
+            )
+            .unwrap();
+            handlers.dismissed.Invoke(&template, None).unwrap();
+        }
+
+        let activated_calls = Arc::new(AtomicUsize::new(0));
+        let dismissed_calls = Arc::new(AtomicUsize::new(0));
+        let before = process_handle_count();
+
+        for i in 0..40 {
+            let act_counter = Arc::clone(&activated_calls);
+            let dis_counter = Arc::clone(&dismissed_calls);
+            let toast = Toast::new(Toast::POWERSHELL_APP_ID)
+                .title("test")
+                .on_activated(move |_| {
+                    act_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+                .on_dismissed(move |_| {
+                    dis_counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                });
+            let template = toast.create_template().unwrap();
+            let handlers = attach_event_handlers(
+                &template,
+                toast.on_activated.as_ref(),
+                toast.on_dismissed.as_ref(),
+            )
+            .unwrap();
+            match i % 3 {
+                0 => handlers
+                    .activated
+                    .as_ref()
+                    .unwrap()
+                    .Invoke(&template, None)
+                    .unwrap(),
+                1 => handlers.dismissed.Invoke(&template, None).unwrap(),
+                _ => handlers.failed.Invoke(&template, None).unwrap(),
+            }
+            let guard = handlers.tokens.lock().unwrap();
+            assert_eq!(guard.activated, None);
+            assert_eq!(guard.dismissed, None);
+            assert_eq!(guard.failed, None);
+        }
+
+        let after = process_handle_count();
+        assert_eq!(
+            after,
+            before,
+            "expected no leaked handles after terminal events, delta={}",
+            after as i64 - before as i64
+        );
+        assert_eq!(activated_calls.load(Ordering::Relaxed), 14);
+        assert_eq!(dismissed_calls.load(Ordering::Relaxed), 13);
     }
 }
